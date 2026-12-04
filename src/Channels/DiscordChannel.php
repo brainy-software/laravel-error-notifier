@@ -3,16 +3,10 @@
 namespace Brainy\ErrorNotifier\Channels;
 
 use Brainy\ErrorNotifier\Formatters\DiscordEmbedFormatter;
-use Illuminate\Support\Facades\Http;
-use Illuminate\Support\Facades\Log;
 use Throwable;
 
-class DiscordChannel implements ChannelInterface
+class DiscordChannel extends WebhookChannel
 {
-    /**
-     * @var array<string, mixed>
-     */
-    protected array $config;
     protected DiscordEmbedFormatter $formatter;
 
     /**
@@ -25,33 +19,13 @@ class DiscordChannel implements ChannelInterface
         $this->formatter = $formatter ?? new DiscordEmbedFormatter();
     }
 
-    public function isEnabled(): bool
+    protected function name(): string
     {
-        return !empty($this->config['enabled']) && !empty($this->config['webhook_url']);
+        return 'Discord';
     }
 
-    public function send(Throwable $exception, array $context): bool
+    protected function buildPayload(Throwable $exception, array $context): array
     {
-        if (!$this->isEnabled()) {
-            return false;
-        }
-
-        try {
-            $payload = $this->formatter->format($exception, $context, $this->config);
-            $response = Http::timeout(5)->post($this->config['webhook_url'], $payload);
-
-            if (!$response->successful()) {
-                Log::warning('ErrorNotifier: Failed to post to Discord webhook.', [
-                    'status' => $response->status(),
-                    'body' => $response->body(),
-                ]);
-                return false;
-            }
-
-            return true;
-        } catch (Throwable $e) {
-            Log::warning('ErrorNotifier: Exception while sending Discord notification: ' . $e->getMessage());
-            return false;
-        }
+        return $this->formatter->format($exception, $context, $this->config);
     }
 }

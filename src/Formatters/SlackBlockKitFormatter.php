@@ -7,14 +7,19 @@ use Throwable;
 class SlackBlockKitFormatter
 {
     protected int $maxTraceLines;
+    protected TraceFormatter $trace;
 
-    public function __construct(int $maxTraceLines = 12)
+    public function __construct(int $maxTraceLines = 12, ?TraceFormatter $trace = null)
     {
         $this->maxTraceLines = $maxTraceLines;
+        $this->trace = $trace ?? new TraceFormatter();
     }
 
     /**
      * Format exception and context into Slack Block Kit payload.
+     *
+     * `$context['message']` (already sanitized by the manager) takes precedence
+     * over the raw exception message.
      *
      * @param Throwable $exception
      * @param array<string, mixed> $context
@@ -24,8 +29,8 @@ class SlackBlockKitFormatter
     public function format(Throwable $exception, array $context, array $config = []): array
     {
         $className = class_basename($exception);
-        $message = $exception->getMessage() ?: '(No message)';
-        $file = $this->formatFilePath($exception->getFile()) . ':' . $exception->getLine();
+        $message = $this->resolveMessage($exception, $context);
+        $file = $this->trace->location($exception);
         $env = strtoupper((string) ($context['environment'] ?? 'UNKNOWN'));
 
         /** @var array<string, mixed> $messageConfig */
@@ -36,7 +41,7 @@ class SlackBlockKitFormatter
 
         $blocks = [];
 
-        // 0. Optional Mention Block
+        // 0. Optional Mention Block (trusted configuration value, sent as-is)
         if (!empty($config['mention'])) {
             $blocks[] = [
                 'type' => 'section',
@@ -47,7 +52,7 @@ class SlackBlockKitFormatter
             ];
         }
 
-        // 1. Header Block (Customizable Title)
+        // 1. Header Block (plain_text: Slack does not parse mentions or links here)
         $titleTemplate = $messageConfig['title'] ?? null;
         if (!empty($titleTemplate) && is_string($titleTemplate)) {
             $title = str_replace(
@@ -63,7 +68,7 @@ class SlackBlockKitFormatter
             'type' => 'header',
             'text' => [
                 'type' => 'plain_text',
-                'text' => $this->truncate($title, 150),
+                'text' => TraceFormatter::truncate($title, 150),
                 'emoji' => true,
             ],
         ];
@@ -73,7 +78,7 @@ class SlackBlockKitFormatter
             'type' => 'section',
             'text' => [
                 'type' => 'mrkdwn',
-                'text' => "*Message:*\n```" . $this->truncate($message, 500) . "```",
+                'text' => "*Message:*\n" . $this->codeBlock(TraceFormatter::truncate($message, 500)),
             ],
         ];
 
@@ -83,39 +88,40 @@ class SlackBlockKitFormatter
         if ($fieldsConfig['file'] ?? true) {
             $fields[] = [
                 'type' => 'mrkdwn',
-                'text' => "*File:*\n`{$file}`",
+                'text' => "*File:*\n" . $this->inlineCode($file),
             ];
         }
 
         if ($fieldsConfig['environment'] ?? true) {
             $fields[] = [
                 'type' => 'mrkdwn',
-                'text' => "*Environment:*\n`{$env}`",
+                'text' => "*Environment:*\n" . $this->inlineCode($env),
             ];
         }
 
         if (($fieldsConfig['url'] ?? true) && !empty($context['url'])) {
-            $method = $context['method'] ?? 'GET';
+            $method = (string) ($context['method'] ?? 'GET');
+            $url = TraceFormatter::truncate((string) $context['url'], 500);
             $fields[] = [
                 'type' => 'mrkdwn',
-                'text' => "*Request:*\n`{$method} {$context['url']}`",
+                'text' => "*Request:*\n" . $this->inlineCode("{$method} {$url}"),
             ];
         }
 
         if (($fieldsConfig['ip'] ?? true) && !empty($context['ip'])) {
             $fields[] = [
                 'type' => 'mrkdwn',
-                'text' => "*Client IP:*\n`{$context['ip']}`",
+                'text' => "*Client IP:*\n" . $this->inlineCode((string) $context['ip']),
             ];
         }
 
         if (($fieldsConfig['user'] ?? true) && !empty($context['user'])) {
             $userInfo = is_array($context['user'])
                 ? ($context['user']['id'] ?? json_encode($context['user']))
-                : (string) $context['user'];
+                : $context['user'];
             $fields[] = [
                 'type' => 'mrkdwn',
-                'text' => "*User:*\n`{$userInfo}`",
+                'text' => "*User:*\n" . $this->inlineCode((string) $userInfo),
             ];
         }
 
@@ -134,7 +140,7 @@ class SlackBlockKitFormatter
                     'type' => 'section',
                     'text' => [
                         'type' => 'mrkdwn',
-                        'text' => "*Request Data (Sanitized):*\n```json\n" . $this->truncate($jsonPayload, 800) . "\n```",
+                        'text' => "*Request Data (Sanitized):*\n" . $this->codeBlock(TraceFormatter::truncate($jsonPayload, 800), 'json'),
                     ],
                 ];
             }
@@ -142,13 +148,13 @@ class SlackBlockKitFormatter
 
         // 5. Stack Trace (App-focused, if enabled)
         if ($fieldsConfig['trace'] ?? true) {
-            $trace = $this->extractAppTrace($exception, $maxTraceLines);
+            $trace = $this->trace->appTrace($exception, $maxTraceLines);
             if (!empty($trace)) {
                 $blocks[] = [
                     'type' => 'section',
                     'text' => [
                         'type' => 'mrkdwn',
-                        'text' => "*Stack Trace (Application Code):*\n```\n" . $this->truncate($trace, 1200) . "\n```",
+                        'text' => "*Stack Trace (Application Code):*\n" . $this->codeBlock(TraceFormatter::truncate($trace, 1200)),
                     ],
                 ];
             }
@@ -182,65 +188,43 @@ class SlackBlockKitFormatter
     }
 
     /**
-     * Extract stack trace focusing on application code (excluding vendor lines).
+     * @param array<string, mixed> $context
      */
-    protected function extractAppTrace(Throwable $exception, ?int $limit = null): string
+    protected function resolveMessage(Throwable $exception, array $context): string
     {
-        $max = $limit ?? $this->maxTraceLines;
-        $lines = [];
-        $basePath = defined('base_path') ? base_path() : getcwd();
+        $message = isset($context['message']) && is_string($context['message'])
+            ? $context['message']
+            : $exception->getMessage();
 
-        foreach ($exception->getTrace() as $index => $frame) {
-            $file = $frame['file'] ?? '[internal]';
-            $line = $frame['line'] ?? 0;
-            $func = ($frame['class'] ?? '') . ($frame['type'] ?? '') . $frame['function'];
-
-            // Relative file path
-            $relFile = $file;
-            if ($basePath && str_starts_with($file, $basePath)) {
-                $relFile = ltrim(substr($file, strlen($basePath)), DIRECTORY_SEPARATOR);
-            }
-
-            // Exclude vendor unless we have no app lines
-            if (str_starts_with($relFile, 'vendor/')) {
-                continue;
-            }
-
-            $lines[] = "#{$index} {$relFile}:{$line} {$func}()";
-
-            if (count($lines) >= $max) {
-                break;
-            }
-        }
-
-        // Fallback to top raw trace frames if no app-specific frames matched
-        if (empty($lines)) {
-            foreach (array_slice($exception->getTrace(), 0, $max) as $index => $frame) {
-                $file = $this->formatFilePath($frame['file'] ?? '[internal]');
-                $line = $frame['line'] ?? 0;
-                $func = ($frame['class'] ?? '') . ($frame['type'] ?? '') . $frame['function'];
-                $lines[] = "#{$index} {$file}:{$line} {$func}()";
-            }
-        }
-
-        return implode("\n", $lines);
+        return $message !== '' ? $message : '(No message)';
     }
 
-    protected function formatFilePath(string $path): string
+    /**
+     * Escape the control characters of Slack mrkdwn (&, <, >) so that untrusted
+     * text cannot create mentions (<!channel>) or links (<url|label>).
+     */
+    public static function escape(string $text): string
     {
-        $basePath = defined('base_path') ? base_path() : getcwd();
-        if ($basePath && str_starts_with($path, $basePath)) {
-            return ltrim(substr($path, strlen($basePath)), DIRECTORY_SEPARATOR);
-        }
-        return $path;
+        return str_replace(['&', '<', '>'], ['&amp;', '&lt;', '&gt;'], $text);
     }
 
-    protected function truncate(string $text, int $limit): string
+    /**
+     * Wrap untrusted text in a code block it cannot break out of.
+     */
+    protected function codeBlock(string $text, string $language = ''): string
     {
-        if (mb_strlen($text) <= $limit) {
-            return $text;
-        }
+        // A zero-width space after every backtick that precedes another one
+        // prevents "```" from ever appearing inside the block.
+        $safe = (string) preg_replace('/`(?=`)/', "`\u{200B}", self::escape($text));
 
-        return mb_substr($text, 0, $limit - 3) . '...';
+        return '```' . ($language !== '' ? $language : '') . "\n" . $safe . "\n```";
+    }
+
+    /**
+     * Wrap untrusted text in an inline code span it cannot break out of.
+     */
+    protected function inlineCode(string $text): string
+    {
+        return '`' . str_replace('`', "\u{02CB}", self::escape($text)) . '`';
     }
 }

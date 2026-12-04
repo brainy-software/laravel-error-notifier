@@ -27,9 +27,9 @@ A lightweight, real-time error notifier for Laravel. No server to run, no SaaS s
 - **Mentions and message customisation**
   Slack (`@channel`, `@here`) and Discord (`@everyone`, `@here`) push mentions, a configurable title template, and per-field visibility toggles.
 - **Throttling**
-  Backed by Laravel's cache, so a burst of identical errors will not flood your channel. By default the same error is sent at most once every 10 minutes.
+  Backed by Laravel's cache, so a burst of identical errors will not flood your channel. By default an error thrown from the same place (class, file and line) is sent at most once every 10 minutes.
 - **Automatic masking of sensitive data**
-  Passwords, API tokens, secrets and credit card numbers in the request payload are replaced with `********` before sending.
+  Passwords, API tokens, secrets and credit card numbers are replaced with `********` before sending — in the request payload, URL query string (e.g. `?token=`, `?signature=`), CLI options (`--password=`) and `key=value` pairs inside exception messages. SQL bindings are stripped from database exception messages.
 - **Sensible exception filtering**
   404 (not found), 422 (validation), 403 (access denied) and 419 (CSRF token mismatch) are excluded by default — the errors your users cause, not the ones you need to fix.
 - **Laravel 11, 12 and 13**
@@ -56,18 +56,19 @@ The package hooks into Laravel transparently. Your existing logging and exceptio
                      │
                      ▼
 [ 3. Throttle check (rate limiter) ]
-   Builds a signature from class, file, line and message, then checks the cache.
+   Builds a signature from class, file and line, then checks the cache.
    An identical error within the window is suppressed, so the channel stays usable
                      │
                      ▼
 [ 4. Context collection & masking ]
    - Request URL, HTTP method, client IP, authenticated user ID
-   - Passwords, tokens and other sensitive keys replaced with ********
+   - Passwords, tokens and other sensitive keys replaced with ******** (payload, URL query, CLI options, exception message)
    - Stack trace stripped of vendor frames, leaving your own code
                      │
                      ▼
 [ 5. Send to the webhook (Slack / Discord) ]
-   Slack Block Kit or Discord Embeds, with a 5 second timeout.
+   Slack Block Kit or Discord Embeds, with a 3 second timeout.
+   During HTTP requests this happens after the response has been sent.
    If the request fails or times out, your application is unaffected
 ```
 
@@ -78,7 +79,7 @@ The package hooks into Laravel transparently. Your existing logging and exceptio
 2. **It fails safely.**
    If Slack or Discord is slow or down, the failure is caught internally. It will never turn into a 500 for your user.
 3. **It protects sensitive data.**
-   The request payload is walked recursively before sending, and keys such as `password`, `token`, `secret` and `credit_card` are masked.
+   The request payload, URL query string, CLI options and exception message are scanned before sending, and keys such as `password`, `token`, `secret`, `signature` and `credit_card` are masked. Text from the exception or request is escaped so it cannot inject mentions or links into Slack/Discord.
 
 ---
 
@@ -254,6 +255,11 @@ return [
         'cache_store' => env('ERROR_NOTIFIER_CACHE_STORE', null), // null = default cache store
     ],
 
+    // Send after the HTTP response (console / queue always send immediately)
+    'defer' => (bool) env('ERROR_NOTIFIER_DEFER', true),
+    // Seconds to wait for each webhook
+    'timeout' => (int) env('ERROR_NOTIFIER_TIMEOUT', 3),
+
     // Exceptions that never trigger a notification
     'ignored_exceptions' => [
         \Symfony\Component\HttpKernel\Exception\NotFoundHttpException::class,
@@ -265,15 +271,30 @@ return [
         \Illuminate\Routing\Exceptions\InvalidSignatureException::class,
     ],
 
-    // Request keys masked before sending
+    // Keys masked before sending (payload, URL query, CLI options, exception message)
     'mask_keys' => [
         'password',
         'password_confirmation',
+        'current_password',
+        'passwd',
+        'pwd',
         'token',
         'secret',
         'api_key',
+        'apikey',
+        'access_token',
         'authorization',
         'credit_card',
+        'card_number',
+        'cvv',
+        'ssn',
+        'otp',
+        'pin',          // keys of 4 chars or fewer match whole words only ("pin_code", not "shipping")
+        'cookie',
+        'session',
+        'private_key',
+        'credential',
+        'signature',
     ],
 
     // Maximum stack trace lines included in a notification
@@ -339,9 +360,9 @@ Copyright (c) 2026 [Brainy Software LLC](https://www.brainy-software.co.jp)
 - **🔔 メンション & メッセージカスタマイズ**:
   - Slack (`@channel`, `@here`) や Discord (`@everyone`, `@here`) のプッシュ通知メンション、タイトルテンプレート変更、各項目の個別表示ON/OFFに完全対応。
 - **🛡️ 通知の連打防止（スロットリング機能）**:
-  - Laravel のキャッシュ機能（Cache）を活用し、同じエラーが短時間に大量発生しても通知がパンクしない仕組み（デフォルト: 同一エラーは10分間に1回のみ通知）。
+  - Laravel のキャッシュ機能（Cache）を活用し、同じエラーが短時間に大量発生しても通知がパンクしない仕組み（デフォルト: 同じ箇所（クラス・ファイル・行）のエラーは10分間に1回のみ通知）。
 - **🔒 機密データの自動マスキング**:
-  - リクエストパラメータ内のパスワード、APIトークン、シークレット鍵、クレジットカード番号などを自動的に `********` に置換して送信。
+  - リクエストパラメータ・URL クエリ文字列（`?token=` `?signature=` 等）・CLI 引数（`--password=`）・例外メッセージ内の `key=value` に含まれるパスワード、APIトークン、シークレット鍵、クレジットカード番号などを自動的に `********` に置換して送信。DB 例外のメッセージからは SQL のバインド値を除去します。
 - **🎯 不要な例外の除外フィルター**:
   - 404（NotFound）、422（バリデーションエラー）、403（アクセス拒否）、419（CSRFトークン不一致）など、対応不要なクライアント起因のエラーはデフォルトで自動除外。
 - **🧩 Laravel 11, 12, 13 完全対応**:
@@ -369,18 +390,18 @@ Copyright (c) 2026 [Brainy Software LLC](https://www.brainy-software.co.jp)
                      │
                      ▼
 [ 3. 連打防止判定 (RateLimiter) ]
-   例外シグネチャ（クラス名・ファイル・行番号・メッセージのハッシュ）を生成
+   例外シグネチャ（クラス名・ファイル・行番号のハッシュ）を生成
    Laravel の Cache を確認し、10分以内の同一エラーであれば通知を抑制（Slack のパンク防止）
                      │
                      ▼
 [ 4. 安全なコンテキスト収集 & 機密マスキング ]
    ・発生 URL、HTTP メソッド、クライアント IP、ログインユーザー ID を収集
-   ・リクエストデータ内のパスワードやトークン等の機密パラメータを自動で ******** に置換
+   ・リクエストデータ・URL クエリ・CLI 引数・例外メッセージ内のパスワードやトークン等を自動で ******** に置換
    ・スタックトレースから vendor 配下の行を除外し、自社コード中心に抜粋
                      │
                      ▼
 [ 5. Webhook へリッチ通知 (Slack / Discord) ]
-   Slack Block Kit または Discord Embeds 形式で Webhook へ送信（タイムアウト 5 秒）
+   Slack Block Kit または Discord Embeds 形式で Webhook へ送信（タイムアウト 3 秒・HTTP リクエスト中はレスポンス送信後に送信）
    ※万が一通知送信が失敗・タイムアウトしても、元のアプリの処理には一切影響を与えません
 ```
 
@@ -391,7 +412,7 @@ Copyright (c) 2026 [Brainy Software LLC](https://www.brainy-software.co.jp)
 2. **完全なフェイルセーフ（通知失敗時もアプリは安全）**:
    Slack や Discord の通信遅延や障害が発生しても、通知処理は内部で安全に catch され、ユーザーへの HTTP レスポンスやアプリの動作を巻き込んでクラッシュすることはありません。
 3. **個人情報・機密情報の自動保護**:
-   送信前にリクエストデータを再帰的に走査し、`password` や `token`、`secret`、`credit_card` などの機密パラメータを自動的に `********` にマスキングします。
+   送信前にリクエストデータ・URL クエリ・CLI 引数・例外メッセージを走査し、`password` や `token`、`secret`、`signature`、`credit_card` などの機密パラメータを自動的に `********` にマスキングします。例外やリクエスト由来の文字列はエスケープされ、Slack / Discord へのメンションやリンクの注入はできません。
 
 ---
 
@@ -573,6 +594,11 @@ return [
         'cache_store' => env('ERROR_NOTIFIER_CACHE_STORE', null), // null の場合はデフォルトキャッシュ
     ],
 
+    // HTTP リクエスト中はレスポンス送信後に通知する（コンソール・キューは即時送信）
+    'defer' => (bool) env('ERROR_NOTIFIER_DEFER', true),
+    // Webhook ごとの待ち時間（秒）
+    'timeout' => (int) env('ERROR_NOTIFIER_TIMEOUT', 3),
+
     // 通知を除外する例外クラス一覧
     'ignored_exceptions' => [
         \Symfony\Component\HttpKernel\Exception\NotFoundHttpException::class,
@@ -584,15 +610,30 @@ return [
         \Illuminate\Routing\Exceptions\InvalidSignatureException::class,
     ],
 
-    // 自動マスキングするリクエストパラメータのキー名
+    // 自動マスキングするキー名（リクエストデータ・URL クエリ・CLI 引数・例外メッセージ）
     'mask_keys' => [
         'password',
         'password_confirmation',
+        'current_password',
+        'passwd',
+        'pwd',
         'token',
         'secret',
         'api_key',
+        'apikey',
+        'access_token',
         'authorization',
         'credit_card',
+        'card_number',
+        'cvv',
+        'ssn',
+        'otp',
+        'pin',          // 4文字以下のキーは単語単位で一致（"pin_code" は対象、"shipping" は対象外）
+        'cookie',
+        'session',
+        'private_key',
+        'credential',
+        'signature',
     ],
 
     // 通知内に表示するスタックトレースの最大行数

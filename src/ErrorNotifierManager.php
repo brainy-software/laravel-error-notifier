@@ -7,6 +7,7 @@ use Brainy\ErrorNotifier\Channels\DiscordChannel;
 use Brainy\ErrorNotifier\Channels\SlackChannel;
 use Illuminate\Contracts\Foundation\Application;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Throwable;
 
 class ErrorNotifierManager
@@ -50,19 +51,71 @@ class ErrorNotifierManager
 
     /**
      * Notify configured channels about the exception if allowed.
+     *
+     * This method never throws: a failure inside the notifier must not interfere
+     * with Laravel's own exception reporting.
      */
     public function notify(Throwable $exception): void
     {
-        if (!$this->shouldNotify($exception)) {
-            return;
-        }
-
-        $context = $this->collectContext();
-
-        foreach ($this->channels as $channel) {
-            if ($channel->isEnabled()) {
-                $channel->send($exception, $context);
+        try {
+            if (!$this->shouldNotify($exception)) {
+                return;
             }
+
+            // Context is collected now, while the request is still available.
+            $context = $this->collectContext($exception);
+
+            if ($this->shouldDefer()) {
+                // Send after the response has been sent to the client so that a
+                // slow webhook does not delay the user-facing response.
+                $this->app->terminating(function () use ($exception, $context): void {
+                    $this->dispatch($exception, $context);
+                });
+                return;
+            }
+
+            $this->dispatch($exception, $context);
+        } catch (Throwable $e) {
+            $this->reportInternalFailure($e);
+        }
+    }
+
+    /**
+     * Send the notification to every enabled channel.
+     *
+     * @param array<string, mixed> $context
+     */
+    protected function dispatch(Throwable $exception, array $context): void
+    {
+        foreach ($this->channels as $channel) {
+            try {
+                if ($channel->isEnabled()) {
+                    $channel->send($exception, $context);
+                }
+            } catch (Throwable $e) {
+                $this->reportInternalFailure($e);
+            }
+        }
+    }
+
+    /**
+     * Whether sending should be postponed until the application terminates.
+     *
+     * Only HTTP requests are deferred: console commands and queue workers are
+     * long-running or terminate without a response, so they send immediately.
+     */
+    protected function shouldDefer(): bool
+    {
+        return (bool) ($this->config['defer'] ?? true)
+            && !$this->app->runningInConsole();
+    }
+
+    protected function reportInternalFailure(Throwable $e): void
+    {
+        try {
+            Log::warning('ErrorNotifier: Failed to process notification: ' . get_class($e));
+        } catch (Throwable) {
+            // Logging is unavailable; give up silently.
         }
     }
 
@@ -116,16 +169,24 @@ class ErrorNotifierManager
     /**
      * Collect request and execution context safely.
      *
+     * Everything returned here is masked and may be sent to third parties.
+     *
      * @return array<string, mixed>
      */
-    public function collectContext(): array
+    public function collectContext(?Throwable $exception = null): array
     {
         $context = [
             'environment' => $this->app->environment(),
         ];
 
+        if ($exception !== null) {
+            $context['message'] = $this->valueMasker->maskExceptionMessage($exception);
+        }
+
         if ($this->app->runningInConsole()) {
-            $context['url'] = 'CLI: ' . implode(' ', $_SERVER['argv'] ?? ['artisan']);
+            /** @var list<string> $argv */
+            $argv = array_values(array_map('strval', (array) ($_SERVER['argv'] ?? ['artisan'])));
+            $context['url'] = 'CLI: ' . implode(' ', $this->valueMasker->maskArgv($argv));
             return $context;
         }
 
@@ -135,7 +196,7 @@ class ErrorNotifierManager
             return $context;
         }
 
-        $context['url'] = $request->fullUrl();
+        $context['url'] = $this->valueMasker->maskUrl($request->fullUrl());
         $context['method'] = $request->method();
         $context['ip'] = $request->ip();
 
@@ -185,11 +246,12 @@ class ErrorNotifierManager
     {
         $messageConfig = $this->config['message'] ?? [];
         $maxTraceLines = $this->config['max_trace_lines'] ?? 12;
+        $timeout = $this->config['timeout'] ?? 3;
 
         /** @var array<string, mixed> $slackRaw */
         $slackRaw = $this->config['channels']['slack'] ?? [];
         $slackConfig = array_merge(
-            ['message' => $messageConfig, 'max_trace_lines' => $maxTraceLines],
+            ['message' => $messageConfig, 'max_trace_lines' => $maxTraceLines, 'timeout' => $timeout],
             $slackRaw
         );
         $this->channels['slack'] = new SlackChannel($slackConfig);
@@ -197,7 +259,7 @@ class ErrorNotifierManager
         /** @var array<string, mixed> $discordRaw */
         $discordRaw = $this->config['channels']['discord'] ?? [];
         $discordConfig = array_merge(
-            ['message' => $messageConfig, 'max_trace_lines' => $maxTraceLines],
+            ['message' => $messageConfig, 'max_trace_lines' => $maxTraceLines, 'timeout' => $timeout],
             $discordRaw
         );
         $this->channels['discord'] = new DiscordChannel($discordConfig);
