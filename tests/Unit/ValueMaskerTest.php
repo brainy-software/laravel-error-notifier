@@ -44,4 +44,49 @@ class ValueMaskerTest extends TestCase
         $this->assertEquals(12345, $masked['nested']['deep']['normal_key']);
         $this->assertEquals('********', $masked['items'][0]['credit_card_number']);
     }
+
+    public function test_default_config_masks_additional_sensitive_keys(): void
+    {
+        $masker = new ValueMasker(config('error-notifier.mask_keys'));
+
+        $masked = $masker->mask([
+            'passwd' => 'a', 'pwd' => 'b', 'otp' => 'c', 'pin' => 'd', 'pin_code' => 'e',
+            'cookie' => 'f', 'session_id' => 'g', 'private_key' => 'h', 'credentials' => 'i',
+            'signature' => 'j', 'userPassword' => 'k', 'x-api-key' => 'l',
+        ]);
+
+        foreach ($masked as $key => $value) {
+            $this->assertSame('********', $value, "Key '{$key}' should be masked");
+        }
+    }
+
+    public function test_short_keys_only_match_whole_segments(): void
+    {
+        $masker = new ValueMasker(config('error-notifier.mask_keys'));
+
+        $masked = $masker->mask([
+            'shipping' => 'express',
+            'spinner' => 'on',
+            'option' => 'x',
+            'user_pin' => '1234',
+            'otpCode' => '000000',
+        ]);
+
+        $this->assertSame('express', $masked['shipping']);
+        $this->assertSame('on', $masked['spinner']);
+        $this->assertSame('x', $masked['option']);
+        $this->assertSame('********', $masked['user_pin']);
+        $this->assertSame('********', $masked['otpCode']);
+    }
+
+    public function test_it_masks_query_string_of_url(): void
+    {
+        $masker = new ValueMasker(['token', 'signature']);
+
+        $this->assertSame(
+            'https://example.com/a?token=********&page=2&signature=********',
+            $masker->maskUrl('https://example.com/a?token=abc&page=2&signature=xyz')
+        );
+        $this->assertSame('https://example.com/a', $masker->maskUrl('https://example.com/a'));
+    }
 }

@@ -11,6 +11,13 @@ class RateLimiter
     protected bool $enabled;
     protected int $period;
 
+    /**
+     * Keys seen by this process while the cache was unavailable.
+     *
+     * @var array<string, true>
+     */
+    protected array $localKeys = [];
+
     public function __construct(CacheRepository $cache, bool $enabled = true, int $period = 600)
     {
         $this->cache = $cache;
@@ -33,7 +40,17 @@ class RateLimiter
 
         // Cache::add only sets the value if it doesn't already exist.
         // It returns true if stored (first occurrence in window), false if already present.
-        $stored = $this->cache->add($key, 1, $this->period);
+        try {
+            $stored = $this->cache->add($key, 1, $this->period);
+        } catch (Throwable) {
+            // Cache is down: fall back to per-process de-duplication so that the
+            // outage itself is still reported without flooding from this process.
+            if (isset($this->localKeys[$key])) {
+                return false;
+            }
+            $this->localKeys[$key] = true;
+            return true;
+        }
 
         if (!$stored) {
             // Increment duplicate counter for analytics/telemetry if supported
@@ -55,11 +72,19 @@ class RateLimiter
     public function getSuppressedCount(Throwable $exception): int
     {
         $countKey = $this->resolveCacheKey($exception) . ':count';
-        return (int) $this->cache->get($countKey, 0);
+        try {
+            return (int) $this->cache->get($countKey, 0);
+        } catch (Throwable) {
+            return 0;
+        }
     }
 
     /**
-     * Generate a unique signature hash for an exception.
+     * Generate a signature hash identifying where an exception was thrown.
+     *
+     * The message is deliberately excluded: it often contains request-specific
+     * values (IDs, input), which would make every occurrence look unique and
+     * defeat throttling.
      */
     public function resolveCacheKey(Throwable $exception): string
     {
@@ -67,9 +92,6 @@ class RateLimiter
             get_class($exception),
             $exception->getFile(),
             $exception->getLine(),
-            $exception->getCode(),
-            // Truncate message to avoid memory overhead
-            substr($exception->getMessage(), 0, 150),
         ]);
 
         return 'error_notifier:' . md5($signature);

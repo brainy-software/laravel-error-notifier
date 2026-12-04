@@ -118,13 +118,19 @@ return [
     | Sensitive Parameter Masking
     |--------------------------------------------------------------------------
     |
-    | Keys matching these patterns will be masked before sending out.
+    | Keys matching these patterns will be masked before sending out. This
+    | applies to request input, URL query parameters, CLI options and
+    | "key=value" pairs found in exception messages. Patterns of 4 characters
+    | or fewer (e.g. "pin") only match a whole word of the key ("pin_code",
+    | "userPin"), so that they do not hit unrelated keys such as "shipping".
     |
     */
     'mask_keys' => [
         'password',
         'password_confirmation',
         'current_password',
+        'passwd',
+        'pwd',
         'token',
         'secret',
         'api_key',
@@ -135,7 +141,29 @@ return [
         'card_number',
         'cvv',
         'ssn',
+        'otp',
+        'pin',
+        'cookie',
+        'session',
+        'private_key',
+        'credential',
+        'signature',
     ],
+
+    /*
+    |--------------------------------------------------------------------------
+    | Delivery
+    |--------------------------------------------------------------------------
+    |
+    | defer:   During HTTP requests, send notifications after the response has
+    |          been sent (via the application's terminating callbacks) so a slow
+    |          webhook never delays the user. Console commands and queue workers
+    |          always send immediately.
+    | timeout: Maximum seconds to wait for each webhook.
+    |
+    */
+    'defer' => (bool) env('ERROR_NOTIFIER_DEFER', true),
+    'timeout' => (int) env('ERROR_NOTIFIER_TIMEOUT', 3),
 
     /*
     |--------------------------------------------------------------------------

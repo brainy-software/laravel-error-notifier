@@ -46,4 +46,18 @@ class RateLimiterTest extends TestCase
         $this->assertTrue($limiter->shouldNotify($exception));
         $this->assertTrue($limiter->shouldNotify($exception));
     }
+
+    public function test_cache_key_ignores_the_exception_message(): void
+    {
+        $limiter = new RateLimiter(Cache::store('array'), true, 600);
+        $exceptions = [];
+        foreach (['Order 1 failed', 'Order 2 failed'] as $message) {
+            $exceptions[] = new RuntimeException($message);
+        }
+
+        $this->assertSame(
+            $limiter->resolveCacheKey($exceptions[0]),
+            $limiter->resolveCacheKey($exceptions[1])
+        );
+    }
 }
