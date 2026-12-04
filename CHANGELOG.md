@@ -3,7 +3,7 @@
 All notable changes to `brainy/laravel-error-notifier` are documented in this file.
 Releases before 1.0.3 are described on the [GitHub releases page](https://github.com/brainy-software/laravel-error-notifier/releases).
 
-## [1.0.3] - 2026-12-XX
+## [1.0.3] - 2026-12-05
 
 This is a **security release**. All users are encouraged to upgrade.
 
